@@ -71,10 +71,12 @@ target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,--as-needed)
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${INCLUDE_DIR})
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${SHARED_DIR})
 
-# beatsaber hook inline hook
+# beatsaber hook inline hook (auto-patched for ARM64 sxtw PC-relative signedness fix)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_and64inlinehook.cmake)
 
 RECURSE_FILES(src_inline_hook_beatsaber_hook_local_extra_c ${EXTERN_DIR}/includes/beatsaber-hook/shared/inline-hook/*.c)
 RECURSE_FILES(src_inline_hook_beatsaber_hook_local_extra_cpp ${EXTERN_DIR}/includes/beatsaber-hook/shared/inline-hook/*.cpp)
+cxj_patch_and64inlinehook(src_inline_hook_beatsaber_hook_local_extra_cpp src_inline_hook_beatsaber_hook_patched_cpp)
 
 target_sources(${COMPILE_ID} PRIVATE ${src_inline_hook_beatsaber_hook_local_extra_c})
-target_sources(${COMPILE_ID} PRIVATE ${src_inline_hook_beatsaber_hook_local_extra_cpp})
+target_sources(${COMPILE_ID} PRIVATE ${src_inline_hook_beatsaber_hook_patched_cpp})

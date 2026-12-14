@@ -109,6 +109,78 @@ jobs:
         cd ${GITHUB_WORKSPACE}
         qpm s qmod
 
+    - name: Verify sxtw patch & QMod Scotland2 manifest
+      run: |
+        set -euo pipefail
+        NDK_PATH="$(cat ${GITHUB_WORKSPACE}/ndkpath.txt | tr -d '\r\n')"
+        OBJDUMP="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+        PATCHED_CPP="${GITHUB_WORKSPACE}/build/patched_inline_hook/And64InlineHook.cpp"
+        DEBUG_SO="${GITHUB_WORKSPACE}/build/debug/lib${module_id}.so"
+        if [ ! -f "${DEBUG_SO}" ]; then
+          DEBUG_SO="${GITHUB_WORKSPACE}/build/debug_lib${module_id}.so"
+        fi
+        QMOD_PATH="${GITHUB_WORKSPACE}/${qmod_name}.qmod"
+        python3 - "${PATCHED_CPP}" "${DEBUG_SO}" "${OBJDUMP}" "${QMOD_PATH}" "lib${module_id}.so" "beatsaber-hook,bsml,custom-types,paper2_scotland2" << 'PYEOF'
+        import json, os, re, subprocess, sys, zipfile
+
+        patched_cpp, debug_so, objdump, qmod_path, expected_so, req_deps_csv = sys.argv[1:7]
+
+        # 1. Verify CMake source-patched And64InlineHook.cpp
+        assert os.path.isfile(patched_cpp), f"Missing patched source: {patched_cpp}"
+        src = open(patched_cpp, "r", encoding="utf-8").read()
+        bad = "(static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u"
+        fix = "(static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3"
+        assert bad not in src, "Unpatched '& ~3u' remains in patched And64InlineHook.cpp"
+        assert "int32_t lsb_bytes" not in src, "Unpatched 'int32_t lsb_bytes' remains in op_adrp"
+        fix_cnt = len(re.findall(re.escape(fix) + r"(?!u)", src))
+        assert fix_cnt >= 3, f"Expected >=3 patched '& ~3' sites, found {fix_cnt}"
+        print(f"[OK] Patched source verified ({fix_cnt} '& ~3' sites, 64-bit op_adrp lsb_bytes)")
+
+        # 2. Verify compiler-emitted sign extension (handles both non-LTO and -flto inlining)
+        assert os.path.isfile(debug_so), f"Missing debug binary: {debug_so}"
+        dis = subprocess.check_output(
+            [objdump, "-d", "--demangle", "--disassemble-symbols=A64HookFunctionV,A64HookFunction", debug_so],
+            text=True,
+        )
+        if "<A64HookFunctionV>:" in dis or "<A64HookFunction>:" in dis:
+            sign_ext = re.findall(r"^.*\b(?:sxtw|sbfx\s+x|sbfiz\s+x)\b.*$", dis, flags=re.MULTILINE)
+            for line in sign_ext:
+                print("  " + line.strip())
+            assert len(sign_ext) >= 3, f"Expected >=3 sign-extending instructions in A64HookFunction*, got {len(sign_ext)}"
+            print(f"[OK] Disassembly verified ({len(sign_ext)} sign-extending instructions in A64HookFunction*)")
+        else:
+            # Under -flto, A64HookFunctionV may be inlined into callers; verify via full .text disassembly
+            full_dis = subprocess.check_output([objdump, "-d", debug_so], text=True)
+            lines = full_dis.splitlines()
+            loadlit_or_pcrel_ok = 0
+            for idx, ln in enumerate(lines):
+                if re.search(r"\bsbfx\s+w\d+,\s*w\d+,\s*#(?:0x)?3,\s*#(?:0x)?(?:15|21)\b", ln):
+                    win = "\n".join(lines[idx:idx + 12])
+                    if re.search(r"\band\s+w\d+,\s*w\d+,\s*#0xfffffffc\b", win):
+                        assert re.search(r"\b(?:sxtw|sbfx\s+x|sbfiz\s+x)\b", win), (
+                            f"Found unpatched PC-relative fixup without sign extension near:\n{win}"
+                        )
+                        loadlit_or_pcrel_ok += 1
+            assert loadlit_or_pcrel_ok >= 1, "Could not locate patched And64InlineHook PC-relative fixups in .text"
+            print(f"[OK] LTO full-.text verification passed ({loadlit_or_pcrel_ok} sign-extended fixup sites)")
+
+        # 3. Verify QMod archive contains valid Scotland2 mod.json, binary, and runtime dependencies
+        assert os.path.isfile(qmod_path), f"Missing QMod: {qmod_path}"
+        with zipfile.ZipFile(qmod_path, "r") as zf:
+            names = set(zf.namelist())
+            assert "mod.json" in names, f"mod.json missing from {qmod_path}"
+            assert expected_so in names, f"{expected_so} missing from {qmod_path}"
+            manifest = json.loads(zf.read("mod.json").decode("utf-8"))
+        assert manifest.get("modloader") == "Scotland2", f"Expected modloader='Scotland2', got {manifest.get('modloader')!r}"
+        mod_files = set(manifest.get("modFiles", [])) | set(manifest.get("lateModFiles", []))
+        assert expected_so in mod_files, f"{expected_so} not listed in modFiles/lateModFiles: {mod_files}"
+        dep_ids = {d.get("id") for d in manifest.get("dependencies", [])}
+        req_deps = set(req_deps_csv.split(","))
+        missing = req_deps - dep_ids
+        assert not missing, f"Missing QMod runtime dependencies: {sorted(missing)} (found: {sorted(dep_ids)})"
+        print(f"[OK] QMod verified: modloader=Scotland2, modFiles={sorted(mod_files)}, deps={sorted(dep_ids)}")
+        PYEOF
+
     - name: Get Library Name
       id: libname
       run: |
@@ -137,12 +209,12 @@ jobs:
       id: upload_file_release
       uses: softprops/action-gh-release@v0.1.15
       with:
-        tag_name: ${{ github.event.inputs.version }}
+        tag_name: ${{ steps.version.outputs.TAG }}
         draft: true
         generate_release_notes: true
         files: |
           ./build/${{ steps.libname.outputs.NAME }}
-          ./build/debug_${{ steps.libname.outputs.NAME }}
+          ./build/debug/${{ steps.libname.outputs.NAME }}
           ./${{ env.qmod_name }}.qmod
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
