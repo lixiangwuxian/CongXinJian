@@ -11,6 +11,7 @@ const I18nStrings kChinese = {
     "手动位移",
     "手动旋转",
     "手动6DOF",
+    "挥剑校准",
     "自动位移",
     "自动旋转",
 
@@ -47,6 +48,11 @@ const I18nStrings kChinese = {
 
     // Buttons
     "重置偏移",
+    "导入到当前槽位",
+    "导出到游戏设置",
+
+    // Live in-gameplay auto-tune (MetaCore disables automatic leaderboard upload; does not alter local manual-retry replays)
+    "局内实时微调(禁自动上传)",
 
     // Mod settings
     "语言",
@@ -61,6 +67,7 @@ const I18nStrings kEnglish = {
     "Manual Pos",
     "Manual Rot",
     "Manual 6DOF",
+    "Swing Bench",
     "Auto Pos",
     "Auto Rot",
 
@@ -97,6 +104,11 @@ const I18nStrings kEnglish = {
 
     // Buttons
     "Reset",
+    "Import Native",
+    "Export Native",
+
+    // Live in-gameplay auto-tune (MetaCore disables automatic leaderboard upload; does not alter local manual-retry replays)
+    "Live Tune (No Auto-Upload)",
 
     // Mod settings
     "Language",
@@ -115,5 +127,5 @@ Language GetLanguage() {
 }
 
 void SetLanguage(Language lang) {
-    g_language = lang;
+    g_language = (lang == Language::Chinese) ? Language::Chinese : Language::English;
 }

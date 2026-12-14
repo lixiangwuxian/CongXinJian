@@ -1,7 +1,10 @@
 #include "main.hpp"
 
 #include "config.hpp"
+#include "custom-types/shared/register.hpp"
+#include "gameplay_calibrator.hpp"
 #include "i18n.hpp"
+#include "native_offset_sync.hpp"
 #include "offset_controller.hpp"
 #include "scene_tracker.hpp"
 #include "scotland2/shared/modloader.h"
@@ -9,6 +12,7 @@
 #include "ui/settings_tab.hpp"
 
 void InstallVRControllerHooks();
+void InstallNoteCutHooks();
 
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // Stores the ID and version of our mod, and is sent to
@@ -40,17 +44,25 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 // Called later on in the game loading - a good time to install function hooks
 MOD_EXTERN_FUNC void late_load() noexcept {
   il2cpp_functions::Init();
+  custom_types::Register::AutoRegister();
 
+  // Derive Euler display angles from primary normalized quaternions on cold boot
+  // so UI sliders always agree with loaded quaternions even if rotX/Y/Z were omitted.
+  SyncEulerFromQuat(GetTweakConfig().left);
+  SyncEulerFromQuat(GetTweakConfig().right);
   OffsetController::Refresh();
 
   PaperLogger.info("Installing hooks...");
 
   InstallVRControllerHooks();
+  InstallNoteCutHooks();
   SceneTracker::InstallHooks();
+  NativeOffsetSync::InstallHooks();
 
   PaperLogger.info("Installed all hooks!");
 
   SetLanguage(static_cast<Language>(GetTweakConfig().language));
+  GameplayCalibrator::SyncScoreSubmission();
   RegisterSettingsTab();
   RegisterModSettings();
 }

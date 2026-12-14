@@ -22,34 +22,40 @@ constexpr float kSaberLineLen = 0.5f;
 constexpr float kAxisLineLen  = 0.3f;
 constexpr float kLineWidth    = 0.005f;
 
-UnityEngine::GameObject* g_saberLine = nullptr;
-UnityEngine::GameObject* g_axisLine  = nullptr;
-UnityEngine::GameObject* g_normalLine = nullptr;
+// Hold GC-rooted SafePtrUnity handles across frames so Boehm GC (GC_set_no_dls(1))
+// cannot collect managed Unity wrappers while Gizmo lines remain active.
+struct GizmoLine {
+    SafePtrUnity<UnityEngine::GameObject> go{};
+    SafePtrUnity<UnityEngine::Material> mat{};
+};
+
+GizmoLine g_saberLine{};
+GizmoLine g_axisLine{};
+GizmoLine g_normalLine{};
 AdjustmentMode g_activeMode = AdjustmentMode::None;
 
-UnityEngine::GameObject* MakeLine(Color color) {
-    PaperLogger.info("Gizmo: MakeLine start");
+template <typename T>
+bool UnityAlive(SafePtrUnity<T> const& obj) {
+    return obj.isAlive() && UnityEngine::Object::op_Implicit_bool(obj.ptr());
+}
+
+void MakeLine(GizmoLine& line, Color color) {
+    line.go.clear();
+    line.mat.clear();
+
     auto* go = UnityEngine::GameObject::New_ctor(StringW("EzST_Gizmo"));
     if (go == nullptr) {
         PaperLogger.warn("Gizmo: New_ctor returned null");
-        return nullptr;
+        return;
     }
-    PaperLogger.info("Gizmo: GameObject created");
-
-    // Add a simple cube mesh filter + renderer manually is complex.
-    // Instead just use an empty GO — we'll use LineRenderer after all,
-    // but guard against crashes.
+    line.go = go;
     UnityEngine::Object::DontDestroyOnLoad(go);
-    PaperLogger.info("Gizmo: DontDestroyOnLoad done");
 
-    // Try adding LineRenderer
     auto* lr = go->AddComponent<UnityEngine::LineRenderer*>();
     if (lr == nullptr) {
         PaperLogger.warn("Gizmo: AddComponent<LineRenderer> returned null");
-        // Still return the GO, just won't have visuals
-        return go;
+        return;
     }
-    PaperLogger.info("Gizmo: LineRenderer added");
 
     lr->set_positionCount(2);
     lr->set_startWidth(kLineWidth);
@@ -58,33 +64,36 @@ UnityEngine::GameObject* MakeLine(Color color) {
     lr->SetPosition(0, Vec3{0, 0, 0});
     lr->SetPosition(1, Vec3{0, 0, 0});
 
-    // Try to set color material
     auto shader = UnityEngine::Shader::Find(StringW("Unlit/Color"));
     if (!shader) shader = UnityEngine::Shader::Find(StringW("UI/Default"));
     if (!shader) shader = UnityEngine::Shader::Find(StringW("Sprites/Default"));
     if (shader) {
         auto* mat = UnityEngine::Material::New_ctor(shader);
-        mat->set_color(color);
-        lr->set_material(mat);
-        PaperLogger.info("Gizmo: material set");
+        if (mat != nullptr) {
+            mat->set_color(color);
+            lr->set_sharedMaterial(mat);
+            line.mat = mat;
+        }
     } else {
         PaperLogger.warn("Gizmo: no shader found");
     }
-
-    return go;
 }
 
-void DestroyLine(UnityEngine::GameObject*& go) {
-    if (go != nullptr) {
-        UnityEngine::Object::Destroy(go);
-        go = nullptr;
+void DestroyLine(GizmoLine& line) {
+    if (UnityAlive(line.go)) {
+        UnityEngine::Object::Destroy(line.go.ptr());
     }
+    if (UnityAlive(line.mat)) {
+        UnityEngine::Object::Destroy(line.mat.ptr());
+    }
+    line.go.clear();
+    line.mat.clear();
 }
 
-void SetLine(UnityEngine::GameObject* go, Vec3 start, Vec3 dir, float length) {
-    if (go == nullptr) return;
-    auto* lr = go->GetComponent<UnityEngine::LineRenderer*>();
-    if (lr == nullptr) return;
+void SetLine(GizmoLine const& line, Vec3 start, Vec3 dir, float length) {
+    if (!UnityAlive(line.go)) return;
+    auto* lr = line.go.ptr()->GetComponent<UnityEngine::LineRenderer*>();
+    if (lr == nullptr || !UnityEngine::Object::op_Implicit_bool(lr)) return;
     Vec3 end = {start.x + dir.x * length,
                 start.y + dir.y * length,
                 start.z + dir.z * length};
@@ -102,10 +111,12 @@ void Show(AdjustmentMode mode) {
     Hide();
     g_activeMode = mode;
 
-    g_saberLine = MakeLine({0.2f, 1.0f, 0.2f, 0.8f});
+    MakeLine(g_saberLine, {0.2f, 1.0f, 0.2f, 0.8f});
 
     if (mode == AdjustmentMode::RotationAuto) {
-        g_axisLine = MakeLine({0.3f, 0.5f, 1.0f, 0.8f});
+        MakeLine(g_axisLine, {0.3f, 0.5f, 1.0f, 0.8f});
+    } else if (mode == AdjustmentMode::SwingBenchmark) {
+        MakeLine(g_normalLine, {1.0f, 0.7f, 0.2f, 0.8f});
     }
     PaperLogger.info("Gizmo: show (mode={})", AdjustmentModeToString(mode));
 }
@@ -124,8 +135,8 @@ void Update(Vec3 controllerPos, Quat controllerRot, Quat saberRotation,
 
     if (VecLen(extraAxis) > 1e-4f) {
         auto worldAxis = Quat::op_Multiply(controllerRot, extraAxis);
-        if (g_axisLine) SetLine(g_axisLine, pivotWorld, worldAxis, kAxisLineLen);
-        if (g_normalLine) SetLine(g_normalLine, pivotWorld, worldAxis, kAxisLineLen);
+        if (UnityAlive(g_axisLine.go)) SetLine(g_axisLine, pivotWorld, worldAxis, kAxisLineLen);
+        if (UnityAlive(g_normalLine.go)) SetLine(g_normalLine, pivotWorld, worldAxis, kAxisLineLen);
     }
 }
 

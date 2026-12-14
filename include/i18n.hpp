@@ -11,6 +11,7 @@ struct I18nStrings {
     const char* modeManualPos;
     const char* modeManualRot;
     const char* modeManual6DOF;
+    const char* modeSwingBenchmark;
     const char* modeAutoPos;
     const char* modeAutoRot;
 
@@ -47,6 +48,11 @@ struct I18nStrings {
 
     // Buttons
     const char* resetOffset;
+    const char* importFromGame;
+    const char* exportToGame;
+
+    // Live in-gameplay auto-tune
+    const char* calLiveToggle;
 
     // Mod settings
     const char* languageLabel;

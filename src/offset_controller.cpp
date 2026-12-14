@@ -37,7 +37,6 @@ void Refresh() {
     auto const& cfg = GetTweakConfig();
     g_left = BuildCache(cfg.left);
     g_right = BuildCache(cfg.right);
-    PaperLogger.debug("Offset cache refreshed (enabled={})", cfg.enabled);
 }
 
 void Apply(UnityEngine::XR::XRNode node, UnityEngine::Transform* transform) {

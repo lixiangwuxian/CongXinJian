@@ -3,12 +3,21 @@
 #include "UnityEngine/Quaternion.hpp"
 #include "UnityEngine/Vector3.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <string_view>
 
 // ── Enums ───────────────────────────────────────────────────────────────
 
-enum class AdjustmentMode : int { None = 0, Position = 1, Rotation = 2, PosAndRot = 3, PositionAuto = 5, RotationAuto = 6 };
+enum class AdjustmentMode : int {
+    None = 0,
+    Position = 1,
+    Rotation = 2,
+    PosAndRot = 3,
+    SwingBenchmark = 4,
+    PositionAuto = 5,
+    RotationAuto = 6
+};
 enum class ControllerButton : int { Trigger = 0, Grip = 1, PrimaryButton = 2, SecondaryButton = 3, ThumbstickPress = 4 };
 
 constexpr std::string_view AdjustmentModeToString(AdjustmentMode m) {
@@ -16,6 +25,7 @@ constexpr std::string_view AdjustmentModeToString(AdjustmentMode m) {
     case AdjustmentMode::Position: return "Position";
     case AdjustmentMode::Rotation: return "Rotation";
     case AdjustmentMode::PosAndRot: return "Pos+Rot";
+    case AdjustmentMode::SwingBenchmark: return "SwingBenchmark";
     case AdjustmentMode::PositionAuto: return "PosAuto";
     case AdjustmentMode::RotationAuto: return "RotAuto";
     default: return "None";
@@ -52,6 +62,7 @@ inline constexpr int kSlotCount = 3;
 
 struct OffsetConfig {
     bool enabled{true};
+    bool liveAutoCal{false};  // smoothly auto-tune saber angle live during gameplay
     HandTweakConfig left{};
     HandTweakConfig right{};
     AdjustmentMode adjustmentMode{AdjustmentMode::None};
@@ -73,17 +84,39 @@ inline constexpr float kSaberFwdZ = 0.7660f;
 inline constexpr float kMenuHandleOffY = 0.030f;
 inline constexpr float kMenuHandleOffZ = 0.055f;
 
+// Single source-of-truth spatial offset limits shared across JSON deserialization,
+// gesture grabs/auto-cal, UI sliders (+-50 cm), and native Import/Export.
+inline constexpr float kMaxOffsetMeters = 0.50f;
+inline constexpr float kMaxOffsetCm = 50.0f;
+
+inline bool IsScalarOffsetWithinBounds(float v) {
+    return std::isfinite(v) && std::fabs(v) <= kMaxOffsetMeters;
+}
+
+inline bool IsOffsetWithinBounds(UnityEngine::Vector3 const& v) {
+    return IsScalarOffsetWithinBounds(v.x) &&
+           IsScalarOffsetWithinBounds(v.y) &&
+           IsScalarOffsetWithinBounds(v.z);
+}
+
 OffsetConfig& GetTweakConfig();
 void LoadTweakConfig();
-void SaveTweakConfig();
+bool SaveTweakConfig();
+bool SaveGlobalConfigOnly();
+void ScheduleDebouncedSave();
+void FlushPendingGlobalSave(bool force = false);
+void FlushPendingConfigSave(bool force = false);
+bool IsGlobalConfigTrusted();
+bool IsActiveSlotTrusted();
+bool LastConfigSaveFailed();
 
 // ── Slot API ────────────────────────────────────────────────────────────
-// Switch the active slot: persists current left/right to the old slot file,
+// Switch the active slot: atomically persists current left/right to the old slot file,
 // then loads the new slot file into g_config.left/right (defaults if absent)
 // and writes the new activeSlot to config.json.
-// Caller is responsible for calling OffsetController::Refresh() and any UI
-// sync after this returns.
-void SwitchToSlot(int slot);
+// Returns false (leaving g_config.activeSlot unchanged) if the requested slot is invalid
+// or persisting the old slot file fails. Caller must restore any UI slot selector on false.
+bool SwitchToSlot(int slot);
 
 // Sync helpers (require il2cpp — only call after late_load).
 void SyncQuatFromEuler(HandTweakConfig& cfg);

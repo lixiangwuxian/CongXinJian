@@ -6,7 +6,6 @@
 using Vec3 = UnityEngine::Vector3;
 using Quat = UnityEngine::Quaternion;
 
-// ── Inline vector/quat math ────────────────────────────────────────────────
 namespace {
 
 Vec3 Cross(Vec3 a, Vec3 b) {
@@ -28,7 +27,6 @@ Vec3 Sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 Add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 Vec3 Scale(Vec3 v, float s) { return {v.x * s, v.y * s, v.z * s}; }
 
-// Quaternion multiply (pure math, no il2cpp)
 Quat QMul(Quat a, Quat b) {
     return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
             a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -43,9 +41,7 @@ Quat QInv(Quat q) {
     return {-q.x * inv, -q.y * inv, -q.z * inv, q.w * inv};
 }
 
-// Rotate vector by quaternion (pure math)
 Vec3 QRotate(Quat q, Vec3 v) {
-    // q * (0,v) * q^-1
     float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
     float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
     float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
@@ -56,9 +52,7 @@ Vec3 QRotate(Quat q, Vec3 v) {
     };
 }
 
-// Extract angle (radians) and axis from a quaternion
 void ToAngleAxis(Quat q, float& angle, Vec3& axis) {
-    // Ensure w is positive for consistent axis direction
     if (q.w < 0.0f) { q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w; }
 
     float sinHalfSq = q.x * q.x + q.y * q.y + q.z * q.z;
@@ -75,27 +69,30 @@ void ToAngleAxis(Quat q, float& angle, Vec3& axis) {
 
 }  // namespace
 
-// ── RotationPointTracker ───────────────────────────────────────────────────
-
 void RotationPointTracker::Reset() {
     std::memset(ata_, 0, sizeof(ata_));
     std::memset(atb_, 0, sizeof(atb_));
     totalWeight_ = 0.0f;
+    accumDt_ = 0.0f;
     hasPrev_ = false;
     hasResult_ = false;
     sampleCount_ = 0;
     localOrigin_ = {0, 0, 0};
 }
 
-void RotationPointTracker::Update(Vec3 pos, Quat rot) {
+void RotationPointTracker::Update(Vec3 pos, Quat rot, float dt) {
     if (!hasPrev_) {
         prevPos_ = pos;
         prevRot_ = rot;
+        accumDt_ = 0.0f;
         hasPrev_ = true;
         return;
     }
 
-    // Compute delta rotation: deltaRot = rot * inverse(prevRot)
+    if (std::isfinite(dt) && dt > 0.0f && dt < 0.5f) {
+        accumDt_ += dt;
+    }
+
     Quat deltaRot = QMul(rot, QInv(prevRot_));
 
     float angle;
@@ -103,72 +100,85 @@ void RotationPointTracker::Update(Vec3 pos, Quat rot) {
     ToAngleAxis(deltaRot, angle, worldAxis);
 
     float angleDeg = angle * (180.0f / 3.14159265f);
-    if (angleDeg < kMinAngleDeg) {
-        prevPos_ = pos;
-        prevRot_ = rot;
-        return;
-    }
-
-    // Find the instantaneous center of rotation in world space.
-    // The center lies on the perpendicular bisector of the chord (prevPos→pos),
-    // constrained to the plane perpendicular to the rotation axis.
-    //
-    // midpoint + t * perpDir = center, where:
-    //   chord = pos - prevPos
-    //   perpDir = cross(worldAxis, chord)  (in-plane perpendicular to chord)
-    //   t = |chord|/2 / tan(angle/2)
     Vec3 chord = Sub(pos, prevPos_);
     float chordLen = Len(chord);
-    if (chordLen < 1e-6f) {
-        prevPos_ = pos;
-        prevRot_ = rot;
+
+    if (angleDeg < kMinAngleDeg) {
+        // Re-anchor if the user translated significantly or waited too long without
+        // rotating, preventing pure translation drift from inflating t = chord/(2*tan(a/2)).
+        if (accumDt_ > kMaxAccumTimeSec || chordLen > kMaxDriftChordM) {
+            prevPos_ = pos;
+            prevRot_ = rot;
+            accumDt_ = 0.0f;
+        }
         return;
     }
 
-    Vec3 midpoint = Scale(Add(prevPos_, pos), 0.5f);
-    Vec3 perpDir = Normalise(Cross(worldAxis, chord));
+    if (angleDeg > kMaxAngleDeg) {
+        prevPos_ = pos;
+        prevRot_ = rot;
+        accumDt_ = 0.0f;
+        return;
+    }
+
+    float axial = Dot(chord, worldAxis);
+    Vec3 chordPerp = Sub(chord, Scale(worldAxis, axial));
+    float perpLen = Len(chordPerp);
+    if (perpLen < 1e-6f) {
+        prevPos_ = pos;
+        prevRot_ = rot;
+        accumDt_ = 0.0f;
+        return;
+    }
 
     float halfAngle = angle * 0.5f;
     float tanHalf = std::tan(halfAngle);
     if (std::fabs(tanHalf) < 1e-6f) {
         prevPos_ = pos;
         prevRot_ = rot;
+        accumDt_ = 0.0f;
         return;
     }
 
-    float t = (chordLen * 0.5f) / tanHalf;
+    float t = (perpLen * 0.5f) / tanHalf;
+    // Reject non-physical instantaneous rotation centers (e.g. translation contamination).
+    if (!std::isfinite(t) || t > kMaxSampleRadiusM) {
+        prevPos_ = pos;
+        prevRot_ = rot;
+        accumDt_ = 0.0f;
+        return;
+    }
+
+    Vec3 midpoint = Scale(Add(prevPos_, pos), 0.5f);
+    Vec3 perpDir = Normalise(Cross(worldAxis, chordPerp));
     Vec3 worldCenter = Add(midpoint, Scale(perpDir, t));
 
-    // Convert the rotation axis line (worldCenter, worldAxis) to local space of
-    // the current controller pose.
     Quat invRot = QInv(rot);
     Vec3 localPoint = QRotate(invRot, Sub(worldCenter, pos));
     Vec3 localDir = Normalise(QRotate(invRot, worldAxis));
 
-    // Weight by angular velocity (larger rotations → more reliable)
-    float weight = angleDeg;
+    if (!std::isfinite(localPoint.x) || !std::isfinite(localPoint.y) || !std::isfinite(localPoint.z) ||
+        Len(localPoint) > kMaxSampleRadiusM + 0.05f) {
+        prevPos_ = pos;
+        prevRot_ = rot;
+        accumDt_ = 0.0f;
+        return;
+    }
 
+    float weight = angleDeg;
     AccumulateLine(localPoint, localDir, weight);
     sampleCount_++;
 
-    // Try to solve after enough samples
     if (sampleCount_ >= kMinSamples) {
         hasResult_ = Solve();
     }
 
     prevPos_ = pos;
     prevRot_ = rot;
+    accumDt_ = 0.0f;
 }
 
-// Accumulate a line constraint: the pivot lies on the line (point + t*dir).
-// We want to minimize the squared distance from pivot to each line.
-// dist²(pivot, line) = |cross(pivot - point, dir)|²
-//                    = |(pivot - point)|² - dot(pivot - point, dir)²
-//
-// This gives: (I - dir*dir^T) * pivot = (I - dir*dir^T) * point
-// Which is a rank-2 constraint per line. We accumulate into normal equations.
 void RotationPointTracker::AccumulateLine(Vec3 p, Vec3 d, float weight) {
-    // M = I - d*d^T  (projection onto plane perpendicular to d)
     float M[3][3];
     float dv[3] = {d.x, d.y, d.z};
     float pv[3] = {p.x, p.y, p.z};
@@ -179,8 +189,6 @@ void RotationPointTracker::AccumulateLine(Vec3 p, Vec3 d, float weight) {
         }
     }
 
-    // A^T A += weight * M^T M = weight * M * M  (M is symmetric & idempotent, so M*M = M)
-    // A^T b += weight * M * p
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
             ata_[i][j] += weight * M[i][j];
@@ -193,29 +201,66 @@ void RotationPointTracker::AccumulateLine(Vec3 p, Vec3 d, float weight) {
     totalWeight_ += weight;
 }
 
-// Solve the 3x3 system via Gaussian elimination with partial pivoting.
 bool RotationPointTracker::Solve() {
     if (totalWeight_ < 1e-6f) return false;
 
-    // Copy so we don't destroy the accumulators (we keep accumulating)
+    // True rotation-invariant spectral conditioning check on symmetric PSD matrix ata_
+    // via 3x3 cyclic Jacobi eigenvalues: require minEig / maxEig >= kMinCondRatio.
+    float sym[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            sym[i][j] = 0.5f * (ata_[i][j] + ata_[j][i]);
+        }
+    }
+    for (int sweep = 0; sweep < 20; ++sweep) {
+        float off = std::fabs(sym[0][1]) + std::fabs(sym[0][2]) + std::fabs(sym[1][2]);
+        if (off < 1e-9f) break;
+        for (int p = 0; p < 2; ++p) {
+            for (int q = p + 1; q < 3; ++q) {
+                float apq = sym[p][q];
+                if (std::fabs(apq) < 1e-12f) continue;
+                float app = sym[p][p];
+                float aqq = sym[q][q];
+                float tau = (aqq - app) / (2.0f * apq);
+                float t = (tau >= 0.0f)
+                              ? (1.0f / (tau + std::sqrt(1.0f + tau * tau)))
+                              : (-1.0f / (-tau + std::sqrt(1.0f + tau * tau)));
+                float c = 1.0f / std::sqrt(1.0f + t * t);
+                float s = t * c;
+                sym[p][p] = app - t * apq;
+                sym[q][q] = aqq + t * apq;
+                sym[p][q] = sym[q][p] = 0.0f;
+                int r = 3 - p - q;
+                float arp = sym[r][p];
+                float arq = sym[r][q];
+                sym[r][p] = sym[p][r] = c * arp - s * arq;
+                sym[r][q] = sym[q][r] = s * arp + c * arq;
+            }
+        }
+    }
+    float e0 = sym[0][0], e1 = sym[1][1], e2 = sym[2][2];
+    float minEig = e0 < e1 ? (e0 < e2 ? e0 : e2) : (e1 < e2 ? e1 : e2);
+    float maxEig = e0 > e1 ? (e0 > e2 ? e0 : e2) : (e1 > e2 ? e1 : e2);
+    if (!std::isfinite(minEig) || !std::isfinite(maxEig) || maxEig < 1e-8f ||
+        minEig <= 0.0f || (minEig / maxEig) < kMinCondRatio) {
+        return false;
+    }
+
     float a[3][4];
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) a[i][j] = ata_[i][j];
         a[i][3] = atb_[i];
     }
 
-    // Forward elimination with partial pivoting
     for (int col = 0; col < 3; col++) {
-        // Find pivot
         int maxRow = col;
         float maxVal = std::fabs(a[col][col]);
         for (int row = col + 1; row < 3; row++) {
             float v = std::fabs(a[row][col]);
             if (v > maxVal) { maxVal = v; maxRow = row; }
         }
-        if (maxVal < 1e-8f) return false;  // singular
+        if (maxVal < 1e-8f) return false;
 
-        // Swap rows
         if (maxRow != col) {
             for (int j = 0; j < 4; j++) {
                 float tmp = a[col][j];
@@ -224,7 +269,6 @@ bool RotationPointTracker::Solve() {
             }
         }
 
-        // Eliminate below
         for (int row = col + 1; row < 3; row++) {
             float factor = a[row][col] / a[col][col];
             for (int j = col; j < 4; j++) {
@@ -233,7 +277,6 @@ bool RotationPointTracker::Solve() {
         }
     }
 
-    // Back substitution
     float x[3];
     for (int i = 2; i >= 0; i--) {
         x[i] = a[i][3];
@@ -243,6 +286,15 @@ bool RotationPointTracker::Solve() {
         x[i] /= a[i][i];
     }
 
-    localOrigin_ = {x[0], x[1], x[2]};
+    if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2])) {
+        return false;
+    }
+
+    Vec3 candidate{x[0], x[1], x[2]};
+    if (Len(candidate) > kMaxPivotDistM) {
+        return false;
+    }
+
+    localOrigin_ = candidate;
     return true;
 }
